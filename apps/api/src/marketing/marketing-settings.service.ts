@@ -1,0 +1,350 @@
+import type { Db } from "@crm/db";
+import {
+	assertSendable,
+	maskKey,
+	queueDirect,
+	readMarketingSettings,
+	writeMarketingSettings,
+} from "@crm/db/marketing";
+import { BadRequestException, Injectable } from "@nestjs/common";
+import { AgentTriggerService } from "../agent/agent-trigger.service";
+import { blankToNull, normalizeEmail } from "../crm/values";
+import { InjectDatabase } from "../database/database.constants";
+import { MarketingDrainService } from "./marketing-drain.service";
+import type { DnsRecord } from "./resend.service";
+import { ResendService } from "./resend.service";
+
+export type MarketingStatus = { onboarded: boolean };
+
+export type MarketingSettingsView = {
+	connected: boolean;
+	apiKeyMask: string | null;
+	sendingDomain: string | null;
+	fromName: string | null;
+	fromAddress: string | null;
+	replyTo: string | null;
+	postalAddress: string | null;
+	sendsPerMinute: number;
+	quietStart: number | null;
+	quietEnd: number | null;
+	timeZone: string;
+	dailyCap: number | null;
+	onboardedAt: Date | null;
+	sendable: { ok: boolean; missing: string[] };
+};
+
+@Injectable()
+export class MarketingSettingsService {
+	constructor(
+		@InjectDatabase() private readonly db: Db,
+		private readonly resend: ResendService,
+		private readonly drain: MarketingDrainService,
+		private readonly agent: AgentTriggerService,
+	) {}
+
+	async status(): Promise<MarketingStatus> {
+		const settings = await readMarketingSettings(this.db);
+		return { onboarded: settings.onboardedAt !== null };
+	}
+
+	async settings(): Promise<MarketingSettingsView> {
+		const [settings, sendable] = await Promise.all([
+			readMarketingSettings(this.db),
+			assertSendable(this.db),
+		]);
+
+		return {
+			connected: settings.resendApiKey !== null,
+			apiKeyMask: maskKey(settings.resendApiKey),
+			sendingDomain: settings.sendingDomain,
+			fromName: settings.fromName,
+			fromAddress: settings.fromAddress,
+			replyTo: settings.replyTo,
+			postalAddress: settings.postalAddress,
+			sendsPerMinute: settings.sendsPerMinute,
+			quietStart: settings.quietStart,
+			quietEnd: settings.quietEnd,
+			timeZone: settings.timeZone,
+			dailyCap: settings.dailyCap,
+			onboardedAt: settings.onboardedAt,
+			sendable: sendable.ok
+				? { ok: true, missing: [] }
+				: { ok: false, missing: sendable.missing },
+		};
+	}
+
+	async saveKey(key: string): Promise<{ state: string; message?: string }> {
+		const trimmed = blankToNull(key);
+		if (!trimmed) throw new BadRequestException("Paste your Resend API key.");
+
+		const check = await this.resend.verifyKey(trimmed);
+
+		if (check.state === "invalid") {
+			throw new BadRequestException(
+				check.message ?? "Resend does not recognise that key.",
+			);
+		}
+
+		await writeMarketingSettings(this.db, { resendApiKey: trimmed });
+		await this.agent.marketingConnected().catch(() => {});
+
+		return { state: check.state, message: check.message };
+	}
+
+	async disconnect(): Promise<void> {
+		await writeMarketingSettings(this.db, {
+			resendApiKey: null,
+			resendDomainId: null,
+			sendingDomain: null,
+		});
+	}
+
+	async saveIdentity(input: {
+		fromName: string;
+		fromAddress: string;
+		replyTo?: string | null;
+		postalAddress: string;
+	}): Promise<void> {
+		const fromAddress = normalizeEmail(input.fromAddress);
+		if (!fromAddress)
+			throw new BadRequestException("A from address is required.");
+
+		const postalAddress = blankToNull(input.postalAddress);
+		if (!postalAddress) {
+			throw new BadRequestException(
+				"A postal address is required by law on marketing email.",
+			);
+		}
+
+		const settings = await readMarketingSettings(this.db);
+		const domain = settings.sendingDomain;
+
+		const host = fromAddress.split("@")[1] ?? "";
+
+		if (domain && host !== domain && !host.endsWith(`.${domain}`)) {
+			throw new BadRequestException(
+				`Resend will only send from ${domain}. Use something@${domain}, or change the sending domain first.`,
+			);
+		}
+
+		await writeMarketingSettings(this.db, {
+			fromName: blankToNull(input.fromName),
+			fromAddress,
+			replyTo: input.replyTo ? normalizeEmail(input.replyTo) : null,
+			postalAddress,
+		});
+	}
+
+	async saveSending(input: {
+		sendsPerMinute: number;
+		dailyCap: number | null;
+		quietStart: number | null;
+		quietEnd: number | null;
+		timeZone: string;
+	}): Promise<void> {
+		await writeMarketingSettings(this.db, {
+			sendsPerMinute: input.sendsPerMinute,
+			dailyCap: input.dailyCap,
+			quietStart: input.quietStart,
+			quietEnd: input.quietEnd,
+			timeZone: input.timeZone,
+		});
+	}
+
+	async domain(): Promise<{
+		name: string | null;
+		status: string;
+		records: DnsRecord[];
+		openTracking: boolean;
+		clickTracking: boolean;
+	}> {
+		const settings = await readMarketingSettings(this.db);
+
+		if (!settings.resendDomainId) {
+			return {
+				name: settings.sendingDomain,
+				status: "not_started",
+				records: [],
+				openTracking: false,
+				clickTracking: false,
+			};
+		}
+
+		const state = await this.resend.readDomain(settings.resendDomainId);
+
+		if (!state) {
+			return {
+				name: settings.sendingDomain,
+				status: "unknown",
+				records: [],
+				openTracking: false,
+				clickTracking: false,
+			};
+		}
+
+		return {
+			name: state.name,
+			status: state.status,
+			records: state.records,
+			openTracking: state.openTracking,
+			clickTracking: state.clickTracking,
+		};
+	}
+
+	async domains(): Promise<
+		{ id: string; name: string; status: string; selected: boolean }[]
+	> {
+		const [settings, rows] = await Promise.all([
+			readMarketingSettings(this.db),
+			this.resend.listDomains(),
+		]);
+
+		return rows.map((row) => ({
+			...row,
+			selected: row.id === settings.resendDomainId,
+		}));
+	}
+
+	async setDomain(
+		name: string,
+	): Promise<{ status: string; name: string; exists: boolean }> {
+		const host = blankToNull(name)
+			?.toLowerCase()
+			.replace(/^https?:\/\//, "");
+		if (!host) throw new BadRequestException("Enter a domain to send from.");
+
+		const known = await this.resend.listDomains();
+		const match = known.find((row) => row.name.toLowerCase() === host);
+
+		if (match) {
+			await writeMarketingSettings(this.db, {
+				resendDomainId: match.id,
+				sendingDomain: match.name,
+			});
+
+			return { status: match.status, name: match.name, exists: true };
+		}
+
+		return { status: "not_in_resend", name: host, exists: false };
+	}
+
+	async useDomain(id: string): Promise<{ status: string; name: string }> {
+		const domain = await this.resend.readDomain(id);
+		if (!domain) {
+			throw new BadRequestException("Resend does not have that domain.");
+		}
+
+		await writeMarketingSettings(this.db, {
+			resendDomainId: domain.id,
+			sendingDomain: domain.name,
+		});
+
+		return { status: domain.status, name: domain.name };
+	}
+
+	async createDomain(
+		name: string,
+	): Promise<{ records: DnsRecord[]; status: string }> {
+		const host = blankToNull(name)?.toLowerCase();
+		if (!host) throw new BadRequestException("Enter a subdomain to send from.");
+
+		const created = await this.resend.createDomain(host);
+		if (!created) {
+			throw new BadRequestException("Resend would not create that domain.");
+		}
+
+		await writeMarketingSettings(this.db, {
+			resendDomainId: created.id,
+			sendingDomain: created.name,
+		});
+
+		return { records: created.records, status: created.status };
+	}
+
+	async verifyDomain(): Promise<{ status: string }> {
+		const settings = await readMarketingSettings(this.db);
+		if (!settings.resendDomainId) {
+			throw new BadRequestException("There is no sending domain to check yet.");
+		}
+
+		await this.resend.verifyDomain(settings.resendDomainId);
+		const state = await this.resend.readDomain(settings.resendDomainId);
+
+		return { status: state?.status ?? "unknown" };
+	}
+
+	async sendTest(userId: string): Promise<{ to: string }> {
+		const sendable = await assertSendable(this.db);
+		if (!sendable.ok) throw new BadRequestException(sendable.reason);
+
+		const user = await this.db.user.findUnique({
+			where: { id: userId },
+			select: { email: true, name: true },
+		});
+
+		if (!user?.email) {
+			throw new BadRequestException("Your account has no email address.");
+		}
+
+		const template = await this.db.marketingTemplate.findFirst({
+			where: { archivedAt: null },
+			select: { subject: true, document: true },
+			orderBy: { createdAt: "asc" },
+		});
+
+		const result = await queueDirect(this.db, {
+			address: user.email,
+			subject: template?.subject
+				? `[test] ${template.subject}`
+				: "[test] Your marketing setup works",
+			document: template?.document ?? {
+				version: 1,
+				blocks: [
+					{
+						type: "heading",
+						level: 1,
+						text: [{ text: "Your marketing setup works" }],
+					},
+					{
+						type: "text",
+						text: [
+							{
+								text: "This came through the same path a campaign takes — the same renderer, the same footer, the same unsubscribe link. Nothing has gone to a customer.",
+							},
+						],
+					},
+				],
+			},
+			replyTo: user.email,
+			requestedById: userId,
+			origin: "TEST",
+		});
+
+		if (!result.ok) {
+			throw new BadRequestException(
+				result.reason === "unsubscribed"
+					? "You unsubscribed from this workspace's marketing email, so the test cannot go to you."
+					: `The test could not be queued: ${result.reason}.`,
+			);
+		}
+
+		await this.drain.tick();
+
+		const send = await this.db.marketingSend.findUnique({
+			where: { id: result.sendId },
+			select: { status: true, error: true },
+		});
+
+		if (send?.status === "FAILED") {
+			throw new BadRequestException(
+				send.error ?? "Resend refused the test. Check the key and the domain.",
+			);
+		}
+
+		return { to: user.email };
+	}
+
+	async markOnboarded(): Promise<void> {
+		await writeMarketingSettings(this.db, { onboardedAt: new Date() });
+	}
+}
